@@ -20,12 +20,12 @@ video{width:100%;background:#000;border-radius:12px}
 <form id="login"><h1>Roda</h1><input id="nome" placeholder="Seu nome" required maxlength="30"><input id="senha" type="password" placeholder="Senha (se houver)"><button class="forte">Entrar</button><p id="erro" role="alert"></p></form>
 <div id="app" hidden>
 <aside><h2>Canais de voz</h2><div id="canais" style="display:contents"></div></aside>
-<main><h2 id="titulo">Escolha um canal de voz</h2><div id="telas"></div>
+<main><h2 id="titulo">Escolha um canal de voz</h2><p id="estado" role="status"></p><div id="telas"></div>
 <div id="controles" hidden><button id="mic">Desligar microfone</button><select id="modo" aria-label="Qualidade da transmissão" style="font:inherit;border-radius:8px"><option value="detail">Imagem nítida</option><option value="motion">Movimento fluido (jogos)</option></select><button id="tela">Transmitir tela</button><button id="sair">Sair da chamada</button></div></main>
 <section id="chat"><div id="msgs"></div><form id="envio" style="display:flex;gap:6px"><input id="texto" placeholder="Mensagem para todos" style="flex:1;min-width:0"><button>Enviar</button></form></section></div>
 <script>
 const $=id=>document.getElementById(id), SALAS=['Geral','Jogos','Estudos'];
-let ws,meuId,sala=null,mic=null,tela=null,lista=[];
+let ice,ws,meuId,sala=null,mic=null,tela=null,lista=[];
 const pares=new Map();
 const mandar=m=>ws.send(JSON.stringify(m));
 $('login').onsubmit=e=>{
@@ -37,7 +37,7 @@ $('login').onsubmit=e=>{
   ws.onmessage=ev=>{fila=fila.then(()=>receber(JSON.parse(ev.data))).catch(console.error)};
 };
 async function receber(m){
-  if(m.tipo==='ola'){meuId=m.id;$('login').hidden=true;$('app').hidden=false;desenhar()}
+  if(m.tipo==='ola'){meuId=m.id;ice=m.ice;$('login').hidden=true;$('app').hidden=false;desenhar()}
   if(m.tipo==='presenca'){lista=m.lista;desenhar()}
   if(m.tipo==='pares')m.pares.forEach(p=>criar(p.id,p.nome));
   if(m.tipo==='entrou')criar(m.id,m.nome);
@@ -60,7 +60,7 @@ async function entrar(s){
   mandar({tipo:'entrar',sala:s});desenhar();
 }
 function criar(id,nome){
-  const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+  const pc=new RTCPeerConnection({iceServers:ice});
   const p={pc,nome,fazendo:false,ignorar:false,midias:new Map(),envioTela:[]};pares.set(id,p);
   pc.onicecandidate=({candidate})=>candidate&&mandar({tipo:'sinal',para:id,sinal:{candidate}});
   pc.onnegotiationneeded=async()=>{try{p.fazendo=true;await pc.setLocalDescription();mandar({tipo:'sinal',para:id,sinal:{description:pc.localDescription}})}finally{p.fazendo=false}};
@@ -71,6 +71,7 @@ function criar(id,nome){
     v.srcObject=st;v.hidden=!st.getVideoTracks().length;v.play().catch(()=>{});
   };
   pc.onsignalingstatechange=()=>{if(pc.signalingState==='stable')qualidade(pc)};
+  pc.onconnectionstatechange=estado;
   pc.createDataChannel('base');
   mic?.getTracks().forEach(t=>pc.addTrack(t,mic));
   if(tela)p.envioTela=tela.getTracks().map(t=>pc.addTrack(t,tela));
@@ -94,7 +95,11 @@ async function sinal(de,{description,candidate}){
     if(description.type==='offer'){await pc.setLocalDescription();mandar({tipo:'sinal',para:de,sinal:{description:pc.localDescription}})}
   }else try{await pc.addIceCandidate(candidate)}catch(e){if(!p.ignorar)throw e}
 }
-function remover(id){const p=pares.get(id);if(!p)return;p.pc.close();p.midias.forEach(v=>v.remove());pares.delete(id)}
+function estado(){
+  const nomes={new:'conectando',connecting:'conectando',connected:'conectado',disconnected:'reconectando',failed:'falhou (rede bloqueou a conexão)',closed:''};
+  $('estado').textContent=[...pares.values()].map(p=>p.nome+': '+nomes[p.pc.connectionState]).join(' | ');
+}
+function remover(id){const p=pares.get(id);if(!p)return;p.pc.close();p.midias.forEach(v=>v.remove());pares.delete(id);estado()}
 function pararTela(){
   if(!tela)return;tela.getTracks().forEach(t=>t.stop());tela=null;
   pares.forEach(p=>{p.envioTela.forEach(s=>p.pc.removeTrack(s));p.envioTela=[]});
