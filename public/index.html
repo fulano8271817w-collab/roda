@@ -1,0 +1,116 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roda</title>
+<style>
+:root{--fundo:#10343a;--lado:#0b272c;--painel:#17464d;--texto:#eef6f3;--suave:#9fc0bb;--sol:#ffc247;--alerta:#ff7a6b}
+*{box-sizing:border-box}body{margin:0;height:100dvh;background:var(--fundo);color:var(--texto);font:15px system-ui,sans-serif}
+button,input{font:inherit;border-radius:8px;border:0;padding:9px 12px}button{background:var(--painel);color:var(--texto);cursor:pointer}
+button.forte,button.ativo{background:var(--sol);color:#1d1600}button:focus-visible,input:focus-visible{outline:2px solid var(--sol)}
+[hidden]{display:none!important}
+#login{display:grid;gap:10px;width:min(320px,90vw);margin:18vh auto}
+#app{display:grid;grid-template-columns:220px 1fr 300px;height:100%}
+aside{background:var(--lado);padding:14px;display:flex;flex-direction:column;gap:6px;overflow:auto}
+aside small{color:var(--suave);padding-left:14px}
+main{display:flex;flex-direction:column;min-height:0;padding:14px;gap:10px}
+#telas{flex:1;overflow:auto;display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));align-content:start}
+video{width:100%;background:#000;border-radius:12px}
+#controles{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+#chat{background:var(--lado);display:flex;flex-direction:column;padding:12px;min-height:0;border-left:1px solid var(--painel)}
+#msgs{flex:1;overflow:auto;overflow-wrap:anywhere}#msgs b{color:var(--sol)}
+@media(max-width:800px){body{height:auto}#app{grid-template-columns:1fr}#chat{height:50vh}}
+</style></head><body>
+<form id="login"><h1>Roda</h1><input id="nome" placeholder="Seu nome" required maxlength="30"><input id="senha" type="password" placeholder="Senha (se houver)"><button class="forte">Entrar</button><p id="erro" role="alert"></p></form>
+<div id="app" hidden>
+<aside><h2>Canais de voz</h2><div id="canais" style="display:contents"></div></aside>
+<main><h2 id="titulo">Escolha um canal de voz</h2><div id="telas"></div>
+<div id="controles" hidden><button id="mic">Desligar microfone</button><select id="modo" aria-label="Qualidade da transmissão" style="font:inherit;border-radius:8px"><option value="detail">Imagem nítida</option><option value="motion">Movimento fluido (jogos)</option></select><button id="tela">Transmitir tela</button><button id="sair">Sair da chamada</button></div></main>
+<section id="chat"><div id="msgs"></div><form id="envio" style="display:flex;gap:6px"><input id="texto" placeholder="Mensagem para todos" style="flex:1;min-width:0"><button>Enviar</button></form></section></div>
+<script>
+const $=id=>document.getElementById(id), SALAS=['Geral','Jogos','Estudos'];
+let ws,meuId,sala=null,mic=null,tela=null,lista=[];
+const pares=new Map();
+const mandar=m=>ws.send(JSON.stringify(m));
+$('login').onsubmit=e=>{
+  e.preventDefault();
+  ws=new WebSocket(location.origin.replace(/^http/,'ws'));
+  ws.onopen=()=>mandar({tipo:'ola',nome:$('nome').value,senha:$('senha').value});
+  ws.onclose=ev=>{if(meuId){alert('Conexão perdida. Recarregue a página.')}else $('erro').textContent=ev.code===4001?'Senha incorreta.':'Não foi possível conectar.'};
+  let fila=Promise.resolve();
+  ws.onmessage=ev=>{fila=fila.then(()=>receber(JSON.parse(ev.data))).catch(console.error)};
+};
+async function receber(m){
+  if(m.tipo==='ola'){meuId=m.id;$('login').hidden=true;$('app').hidden=false;desenhar()}
+  if(m.tipo==='presenca'){lista=m.lista;desenhar()}
+  if(m.tipo==='pares')m.pares.forEach(p=>criar(p.id,p.nome));
+  if(m.tipo==='entrou')criar(m.id,m.nome);
+  if(m.tipo==='saiu')remover(m.id);
+  if(m.tipo==='sinal')await sinal(m.de,m.sinal);
+  if(m.tipo==='chat'){const d=document.createElement('p'),b=document.createElement('b');b.textContent=m.nome+': ';d.append(b,m.texto);$('msgs').append(d);d.scrollIntoView()}
+}
+function desenhar(){
+  $('canais').replaceChildren(...SALAS.flatMap(s=>{
+    const b=document.createElement('button');b.textContent='🔊 '+s;if(s===sala)b.className='ativo';b.onclick=()=>entrar(s);
+    return [b,...lista.filter(p=>p.sala===s).map(p=>{const x=document.createElement('small');x.textContent=p.nome;return x})];
+  }));
+  $('titulo').textContent=sala?'Em chamada: '+sala:'Escolha um canal de voz';
+  $('controles').hidden=!sala;
+}
+async function entrar(s){
+  if(s===sala)return;
+  limpar();sala=s;
+  if(!mic)try{mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}})}catch{alert('Sem acesso ao microfone. Você vai entrar só ouvindo.')}
+  mandar({tipo:'entrar',sala:s});desenhar();
+}
+function criar(id,nome){
+  const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+  const p={pc,nome,fazendo:false,ignorar:false,midias:new Map(),envioTela:[]};pares.set(id,p);
+  pc.onicecandidate=({candidate})=>candidate&&mandar({tipo:'sinal',para:id,sinal:{candidate}});
+  pc.onnegotiationneeded=async()=>{try{p.fazendo=true;await pc.setLocalDescription();mandar({tipo:'sinal',para:id,sinal:{description:pc.localDescription}})}finally{p.fazendo=false}};
+  pc.ontrack=({streams:[st]})=>{
+    let v=p.midias.get(st.id);
+    if(!v){v=document.createElement('video');v.autoplay=v.playsInline=v.controls=true;v.title='Tela de '+nome;p.midias.set(st.id,v);$('telas').append(v);
+      st.onremovetrack=()=>{v.hidden=!st.getVideoTracks().length}}
+    v.srcObject=st;v.hidden=!st.getVideoTracks().length;v.play().catch(()=>{});
+  };
+  pc.onsignalingstatechange=()=>{if(pc.signalingState==='stable')qualidade(pc)};
+  pc.createDataChannel('base');
+  mic?.getTracks().forEach(t=>pc.addTrack(t,mic));
+  if(tela)p.envioTela=tela.getTracks().map(t=>pc.addTrack(t,tela));
+  return p;
+}
+function qualidade(pc){
+  for(const s of pc.getSenders()){
+    if(s.track?.kind!=='video')continue;
+    const c=s.getParameters();if(!c.encodings?.length)continue;
+    c.encodings[0].maxBitrate=6000000;
+    c.degradationPreference=s.track.contentHint==='motion'?'maintain-framerate':'maintain-resolution';
+    s.setParameters(c).catch(console.warn);
+  }
+}
+async function sinal(de,{description,candidate}){
+  const p=pares.get(de);if(!p)return;const pc=p.pc;
+  if(description){
+    const colisao=description.type==='offer'&&(p.fazendo||pc.signalingState!=='stable');
+    p.ignorar=colisao&&Number(meuId)>Number(de);if(p.ignorar)return;
+    await pc.setRemoteDescription(description);
+    if(description.type==='offer'){await pc.setLocalDescription();mandar({tipo:'sinal',para:de,sinal:{description:pc.localDescription}})}
+  }else try{await pc.addIceCandidate(candidate)}catch(e){if(!p.ignorar)throw e}
+}
+function remover(id){const p=pares.get(id);if(!p)return;p.pc.close();p.midias.forEach(v=>v.remove());pares.delete(id)}
+function pararTela(){
+  if(!tela)return;tela.getTracks().forEach(t=>t.stop());tela=null;
+  pares.forEach(p=>{p.envioTela.forEach(s=>p.pc.removeTrack(s));p.envioTela=[]});
+  $('minha')?.remove();$('tela').textContent='Transmitir tela';
+}
+function limpar(){pararTela();[...pares.keys()].forEach(remover)}
+$('tela').onclick=async()=>{
+  if(tela)return pararTela();
+  let s;try{s=await navigator.mediaDevices.getDisplayMedia({video:{width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:$('modo').value==='motion'?60:30}},audio:true})}catch{return}
+  if(!sala)return s.getTracks().forEach(t=>t.stop());
+  tela=s;s.getVideoTracks()[0].contentHint=$('modo').value;s.getVideoTracks()[0].onended=pararTela;
+  pares.forEach(p=>p.envioTela=s.getTracks().map(t=>p.pc.addTrack(t,s)));
+  const v=document.createElement('video');v.id='minha';v.autoplay=v.muted=v.playsInline=true;v.srcObject=s;$('telas').prepend(v);
+  $('tela').textContent='Parar transmissão';
+};
+$('mic').onclick=()=>{const t=mic?.getAudioTracks()[0];if(!t)return;t.enabled=!t.enabled;$('mic').textContent=t.enabled?'Desligar microfone':'Ligar microfone'};
+$('sair').onclick=()=>{limpar();mandar({tipo:'sair'});mic?.getTracks().forEach(t=>t.stop());mic=null;sala=null;$('mic').textContent='Desligar microfone';desenhar()};
+$('envio').onsubmit=e=>{e.preventDefault();const t=$('texto').value.trim();if(t)mandar({tipo:'chat',texto:t});$('texto').value=''};
+</script></body></html>
